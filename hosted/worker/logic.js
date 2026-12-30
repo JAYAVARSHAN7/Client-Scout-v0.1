@@ -18,6 +18,7 @@ function leadFields(v){
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function handle(req,env){
  const url=new URL(req.url),p=url.pathname,user=req.headers.get('oai-authenticated-user-id');
+ if(p==='/mcp'&&req.method==='POST')return mcp(req,env,user);
  if(p==='/'){
   let html=UI.replace('<!--IDENTITY-->',user?'<span>Signed in</span><a href="/signout-with-chatgpt?return_to=/" target="_top">Sign out</a>':'<a href="/signin-with-chatgpt?return_to=/" target="_top">Sign in with ChatGPT</a>');
   return new Response(html,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'}});
@@ -60,3 +61,82 @@ async function handle(req,env){
  }catch(e){if(e.message?.match(/required|Invalid|Source must/))return error(e.message); throw e;}
 }
 export default {async fetch(req,env){try{return await handle(req,env)}catch(e){console.error('Client Scout request failed',e?.name);return error('Unable to complete request',500)}}};
+
+const string={type:'string'},number={type:'number',minimum:0},boolean={type:'boolean'};
+const leadProps={name:string,company:string,service:string,contact_email:string,contact_phone:string,source:string,need:string,stage:{type:'string',enum:STAGES},follow_up:string,disclosed:boolean,do_not_contact:boolean,quote:number,received:number,notes:string};
+const schema=(properties,required=[])=>({type:'object',properties,required,additionalProperties:false});
+const tool=(name,description,inputSchema,readOnlyHint)=>({name,description,inputSchema,annotations:{readOnlyHint,destructiveHint:false,openWorldHint:false}});
+const TOOLS=[
+ tool('list_outreach_leads','List prospects in the signed-in individual workspace. Amounts are integer INR paise. Optional stage and page limit; do not conflate drafts with sent messages.',schema({stage:{type:'string',enum:STAGES},limit:{type:'integer',minimum:1,maximum:100},offset:{type:'integer',minimum:0}}),true),
+ tool('get_outreach_lead','Retrieve one owned lead and its recent outreach activity. Amounts in paise.',schema({id:string},['id']),true),
+ tool('list_due_followups','List due or overdue open prospects at a supplied local date YYYY-MM-DD, excluding opted-out and closed leads.',schema({date:string},['date']),true),
+ tool('add_outreach_lead','Create a prospect from verified or user-supplied facts. Only add relevant business contact info; no external outreach. Amounts in INR, not paise.',schema(leadProps,['name']),false),
+ tool('update_outreach_lead','Update specified fields on an owned lead; missing fields remain unchanged. Amounts provided in INR. Do not reopen an opted-out or declined lead unless explicitly directed by the user.',schema({id:string,...leadProps},['id']),false),
+ tool('log_outreach_activity','Save a draft or log an actual user-reported email, call, note or meeting. Does NOT send or dial. Declines and opt-outs stop follow-ups.',schema({id:string,channel:{type:'string',enum:CHANNELS},outcome:{type:'string',enum:OUTCOMES},subject:string,body:string},['id','channel','outcome']),false),
+ tool('record_verified_email_reply','Record a verified Gmail message for an existing owned prospect, by immutable provider message ID. Store only a short business summary; deduplicates. Declines stop outreach; bounces close the email follow-up. No sending.',schema({id:string,message_id:string,summary:string,outcome:{type:'string',enum:['reply','declined','bounce','opt_out']}},['id','message_id','summary','outcome']),false)
+];
+const mcpSuccess=value=>({content:[{type:'text',text:JSON.stringify(value)}]});
+const mcpFailure=message=>({isError:true,content:[{type:'text',text:message}]});
+async function mcp(req,env,user){
+ let j;try{const text=await req.text();if(text.length>50000)return error('Request too large',413);j=JSON.parse(text)}catch{return error('Invalid JSON',400)}
+ if(!j||typeof j!=='object'||Array.isArray(j))return error('Invalid request');
+ const rpc=result=>json({jsonrpc:'2.0',id:j.id??null,result});
+ const rpcError=(code,message)=>json({jsonrpc:'2.0',id:j.id??null,error:{code,message}});
+ if(j.method==='server/discover')return rpc({supportedVersions:['2026-07-28'],capabilities:{tools:{}}});
+ if(j.method==='initialize')return rpc({protocolVersion:j.params?.protocolVersion||'2026-07-28',capabilities:{tools:{}},serverInfo:{name:'Client Scout Outreach',version:'0.2.0'}});
+ if(j.method==='notifications/initialized')return new Response(null,{status:202});
+ if(j.method==='ping')return rpc({});
+ if(j.method==='tools/list')return rpc({tools:TOOLS});
+ if(j.method!=='tools/call')return rpcError(-32601,'Method not found');
+ if(!user)return rpc(mcpFailure('Sign in to your own Client Scout workspace first.'));
+ const {name,arguments:args={}}=j.params||{},db=env.DB;
+ if(!TOOLS.some(t=>t.name===name)||!args||typeof args!=='object'||Array.isArray(args))return rpc(mcpFailure('Invalid tool or arguments'));
+ const lookup=async id=>db.prepare('SELECT * FROM leads WHERE id=? AND owner=?').bind(str(id,36),user).first();
+ const publicLead=l=>{if(!l)return null;const {owner,...publicFields}=l;return publicFields};
+ const invoke=async(path,payload)=>{const origin=new URL(req.url).origin;const r=await handle(new Request(origin+path,{method:'POST',headers:{'Content-Type':'application/json','Origin':origin,'oai-authenticated-user-id':user},body:JSON.stringify(payload)}),env);const v=await r.json();return r.ok?mcpSuccess(v):mcpFailure(v.error||'Request failed')};
+ try{
+ if(name==='list_outreach_leads'){
+  const limit=Math.max(1,Math.min(100,Number.isInteger(args.limit)?args.limit:50)),offset=Math.max(0,Math.min(100000,Number.isInteger(args.offset)?args.offset:0));
+  const stage=STAGES.includes(args.stage)?args.stage:null;
+  const q=stage?db.prepare('SELECT * FROM leads WHERE owner=? AND stage=? ORDER BY updated DESC LIMIT ? OFFSET ?').bind(user,stage,limit,offset):db.prepare('SELECT * FROM leads WHERE owner=? ORDER BY updated DESC LIMIT ? OFFSET ?').bind(user,limit,offset);
+  const records=(await q.all()).results.map(publicLead);return rpc(mcpSuccess({records,next_offset:records.length===limit?offset+limit:null}));
+ }
+ if(name==='list_due_followups'){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(args.date||''))return rpc(mcpFailure('Provide local date YYYY-MM-DD.'));
+  const records=(await db.prepare("SELECT * FROM leads WHERE owner=? AND follow_up!='' AND follow_up<=? AND do_not_contact=0 AND stage NOT IN ('Won','Declined','Dormant') ORDER BY follow_up LIMIT 100").bind(user,args.date).all()).results.map(publicLead);return rpc(mcpSuccess({records}));
+ }
+ if(name==='add_outreach_lead'){
+  const email=str(args.contact_email,254).toLowerCase(),n=str(args.name,160).toLowerCase(),c=str(args.company,160).toLowerCase();
+  if(!n)return rpc(mcpFailure('Name is required.'));
+  const existing=await db.prepare("SELECT * FROM leads WHERE owner=? AND ((?!='' AND lower(contact_email)=?) OR (lower(name)=? AND lower(company)=?)) LIMIT 1").bind(user,email,email,n,c).first();
+  if(existing)return rpc(mcpSuccess({existing:true,record:publicLead(existing)}));
+  return rpc(await invoke('/api/leads',args));
+ }
+ const l=await lookup(args.id);if(!l)return rpc(mcpFailure('Lead not found in your workspace.'));
+ if(name==='get_outreach_lead'){
+  const activity=(await db.prepare('SELECT id,lead_id,channel,outcome,subject,body,created FROM activity WHERE owner=? AND lead_id=? ORDER BY created DESC LIMIT 100').bind(user,l.id).all()).results;
+  return rpc(mcpSuccess({record:publicLead(l),activity}));
+ }
+ if(name==='update_outreach_lead'){
+  const payload={...l,quote:l.quote/100,received:l.received/100,disclosed:!!l.disclosed,do_not_contact:!!l.do_not_contact};
+  for(const k of Object.keys(leadProps))if(Object.hasOwn(args,k))payload[k]=args[k];
+  return rpc(await invoke('/api/leads/'+l.id,payload));
+ }
+ if(name==='log_outreach_activity')return rpc(await invoke('/api/leads/'+l.id+'/activity',args));
+ if(name==='record_verified_email_reply'){
+  const mid=str(args.message_id,160),summary=str(args.summary,500);
+  if(!mid||!summary||!['reply','declined','bounce','opt_out'].includes(args.outcome))return rpc(mcpFailure('Verified message ID, summary and outcome required.'));
+  const subject='Gmail message '+mid;
+  const existing=await db.prepare('SELECT id FROM activity WHERE owner=? AND lead_id=? AND subject=? LIMIT 1').bind(user,l.id,subject).first();
+  if(existing)return rpc(mcpSuccess({duplicate:true,id:existing.id}));
+  // Deterministic key prevents concurrent duplicate provider-message writes.
+  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(user+'|'+l.id+'|'+mid));
+  const activityId=Array.from(new Uint8Array(hash)).map(x=>x.toString(16).padStart(2,'0')).join('');
+  const stop=['declined','opt_out'].includes(args.outcome),bounce=args.outcome==='bounce';
+  const statements=[db.prepare('INSERT OR IGNORE INTO activity(id,owner,lead_id,channel,outcome,subject,body,created) VALUES(?,?,?,?,?,?,?,?)').bind(activityId,user,l.id,'Note',stop?'Do not contact':bounce?'No answer':'Connected',subject,summary,new Date().toISOString())];
+  statements.push(db.prepare("UPDATE leads SET stage=CASE WHEN ?=1 THEN 'Declined' WHEN ?=1 AND stage NOT IN ('Won','Declined') THEN 'Dormant' WHEN stage IN ('Research','Contacted') THEN 'Replied' ELSE stage END,do_not_contact=CASE WHEN ?=1 THEN 1 ELSE do_not_contact END,follow_up='',updated=? WHERE owner=? AND id=?").bind(stop?1:0,bounce?1:0,stop?1:0,new Date().toISOString(),user,l.id));
+  await db.batch(statements);return rpc(mcpSuccess({recorded:true,id:activityId}));
+ }
+ return rpc(mcpFailure('Unsupported tool'));
+ }catch(e){console.error('MCP operation failed',e?.name);return rpc(mcpFailure('Unable to complete operation. Check inputs and retry only after reading current state.'))}
+}
