@@ -1,0 +1,4 @@
+{% extends 'scout/base.html' %}{% block title %}Create account · Client Scout{% endblock %}
+{% block content %}<section class="auth"><p class="eyebrow">GET STARTED</p><h1>Start your own scout.</h1><p>Your leads and notes belong to your account.</p>
+<form method="post">{% csrf_token %}{{ form.as_p }}<button class="primary">Create account</button></form>
+<p>Already registered? <a href="{% url 'login' %}">Sign in</a>.</p></section>{% endblock %}

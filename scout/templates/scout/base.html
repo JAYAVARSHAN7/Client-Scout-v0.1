@@ -1,0 +1,6 @@
+{% load static %}<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}Client Scout{% endblock %}</title><link rel="stylesheet" href="{% static 'scout/app.css' %}"></head>
+<body><header><a class="brand" href="{% url 'dashboard' %}"><span class="mark">CS</span> Client Scout</a>
+{% if user.is_authenticated %}<div class="account"><span>{{ user.username }}</span><form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="quiet">Sign out</button></form></div>{% endif %}
+</header><main>{% block content %}{% endblock %}</main><footer>Client Scout · Your pipeline, your data.</footer></body></html>
