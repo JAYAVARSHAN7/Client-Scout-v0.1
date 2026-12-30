@@ -1,10 +1,14 @@
 # Client Scout
 
-**A privacy-first client pipeline for freelancers, engineers, consultants and early-stage service businesses.**
+**A privacy-first outreach CRM for freelancers, independent salespeople, engineers, consultants and early-stage service businesses.**
+
+## Hosted outreach beta
+
+The `hosted/` implementation extends the concept into an individual workspace for cold email and cold calling. It uses ChatGPT sign-in and account-scoped D1 storage, with an Email Studio, Call Desk, prospect pipeline, follow-up queue, revenue tracking and no-contact preferences. Users write/copy their own emails and log calls; there is no automatic sending, dialing, scraping or guaranteed lead conversion. See [hosted README](hosted/README.md). The Django MVP below remains available for local learning.
 
 Finding prospects is easy. Learning which people actually need your service, following through responsibly, and turning signed work into real revenue is harder. Client Scout helps independent professionals manage that process without mixing up prospect interest, proposals and cash received.
 
-> v0.1 · Working local MVP. Standalone project; not an automated scraping or mass-messaging tool. This is not yet a hosted SaaS.
+> v0.1 · Working local MVP. Standalone project; not an automated scraping or mass-messaging tool. The Django implementation is a local MVP; the hosted implementation is a separate private beta.
 
 ## What works
 
